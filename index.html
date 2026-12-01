@@ -78,6 +78,14 @@
       border-bottom:1px solid rgba(221,205,185,.55);
     }
     header h1{font-size:clamp(1.15rem,1rem + .7vw,1.5rem);font-weight:760;letter-spacing:-.022em;line-height:1.1}
+
+.sync-badge{
+  display:none;align-items:center;justify-content:center;
+  min-width:20px;height:20px;background:var(--red);color:#fff;
+  border-radius:999px;font-size:.7rem;font-weight:700;padding:0 6px;
+  margin-left:8px;animation:syncPulse 1.2s infinite;
+}
+@keyframes syncPulse{0%,100%{opacity:1}50%{opacity:.55}}
     /* Baris kedua: menu kiri, auth kanan */
     .header-row{display:flex;align-items:center;justify-content:space-between;width:100%;margin-top:8px;gap:8px}
     /* tombol Log In pojok kanan header hanya saat belum login — desain di dalam .header-row */
@@ -706,7 +714,10 @@
   <div class="app">
     <header>
       <!-- Baris 1: judul di tengah -->
-      <h1>☕ DELTA Coffee</h1>
+      <div style="display:flex;align-items:center;gap:8px">
+        <h1 style="margin:0">☕ DELTA Coffee</h1>
+        <span id="sync-badge" class="sync-badge" title="Pesanan belum ter-sinkron ke server">–</span>
+      </div>
       <p id="status" style="display:none"></p>
       <!-- Baris 2: menu (kiri) + auth (kanan) -->
       <div class="header-row">
@@ -1611,6 +1622,194 @@
         clearTimeout(t);
       }
     }
+
+    // ===== Optimistic UI + IndexedDB Sync Queue =====
+    // Order dibuat instan di UI (optimistic), antrean dikirim ke worker di background.
+    // Saat offline/gagal: order tersimpan di IndexedDB dengan status MENUNGGU_SYNC,
+    // dikirim ulang otomatis saat koneksi pulih (event `online`).
+    const SYNC_DB_NAME = "delta-coffee";
+    const SYNC_STORE = "pending_orders";
+    let idb = null;
+    let pendingSyncCount = 0;
+    let pendingStatusCount = 0;
+    let pendingItemCount = 0;
+
+    function openSyncDb() {
+      return new Promise((resolve, reject) => {
+        if (!window.indexedDB) return reject(new Error("IndexedDB tidak didukung"));
+        // Versi 2: tambah store pending_status & pending_items
+        const req = indexedDB.open(SYNC_DB_NAME, 2);
+        req.onupgradeneeded = e => {
+          const db2 = e.target.result;
+          if (!db2.objectStoreNames.contains(SYNC_STORE)) {
+            const store = db2.createObjectStore(SYNC_STORE, { keyPath: "id", autoIncrement: true });
+            store.createIndex("status", "status", { unique: false });
+            store.createIndex("waktu", "waktu", { unique: false });
+          }
+          if (!db2.objectStoreNames.contains("pending_status")) {
+            const s2 = db2.createObjectStore("pending_status", { keyPath: "orderId" });
+            s2.createIndex("status", "status", { unique: false });
+          }
+          if (!db2.objectStoreNames.contains("pending_items")) {
+            const s3 = db2.createObjectStore("pending_items", { keyPath: "key" });
+            s3.createIndex("orderId", "orderId", { unique: false });
+            s3.createIndex("status", "done", { unique: false });
+          }
+        };
+        req.onsuccess = e => { idb = e.target.result; resolve(idb); };
+        req.onerror = e => reject(e.target.error);
+      });
+    }
+
+    function syncPut(order) {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction([SYNC_STORE], "readwrite");
+        const store = tx.objectStore(SYNC_STORE);
+        const r = store.put(order);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+
+    function syncGetAll() {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction([SYNC_STORE], "readonly");
+        const store = tx.objectStore(SYNC_STORE);
+        const r = store.getAll();
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+
+    function syncDel(key) {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction([SYNC_STORE], "readwrite");
+        const store = tx.objectStore(SYNC_STORE);
+        const r = store.delete(key);
+        r.onsuccess = () => resolve();
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+
+    function updateSyncBadge() {
+      const el = document.getElementById("sync-badge");
+      if (!el) return;
+      const total = pendingSyncCount + pendingStatusCount + pendingItemCount;
+      if (total > 0) {
+        el.textContent = total;
+        el.style.display = "inline-flex";
+      } else {
+        el.style.display = "none";
+      }
+    }
+
+    // Kirim ulang semua order yang belum ter-sinkron (offline sebelumnya).
+    async function flushSyncQueue() {
+      if (!idb) return;
+      let rows;
+      try { rows = await syncGetAll(); } catch (e) { return; }
+      for (const row of rows) {
+        try {
+          const data = await fetchJson(`${WORKER_URL}/api/order`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ items: row.items, total: row.total, metode: row.metode, username: row.username })
+          });
+          // Sukses: ganti entry lokal dengan data asli dari worker
+          const idx = kasirHistory.findIndex(h => String(h.localId) === String(row.localId));
+          if (idx >= 0) {
+            kasirHistory[idx] = {
+              id: data.id,
+              invoice: data.invoice || data.id,
+              waktu: data.waktu || row.waktu,
+              items: kasirHistory[idx].items,   // pertahankan items asli (dengan catatan)
+              total: row.total,
+              status: data.status || "BARU",
+              metode: row.metode,
+              username: row.username,
+              synced: true
+            };
+          }
+          await syncDel(row.id);
+          pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+          updateSyncBadge();
+          renderKasirHistory();
+        } catch (e) {
+          // Masih gagal — biarkan di antrean, coba lagi saat online berikutnya
+          pendingSyncCount++;
+        }
+      }
+      updateSyncBadge();
+    }
+
+    // Buat order optimistic: tampil segera di UI, sinkron ke worker di background.
+    async function createOrderOptimistic({ items, total, metode, username }) {
+      await openSyncDb();
+      const localId = "LOCAL-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const waktu = new Date().toISOString();
+
+      // 1) Optimistic: masukkan segera ke riwayat UI dengan status MENUNGGU_SYNC
+      const localOrder = {
+        id: localId,
+        invoice: localId,
+        waktu,
+        items,
+        total,
+        status: "MENUNGGU_SYNC",
+        metode,
+        username,
+        localId,
+        synced: false
+      };
+      kasirHistory.unshift(localOrder);
+      pendingSyncCount++;
+      updateSyncBadge();
+      renderKasirHistory();
+      updateFloatCart();
+
+      // 2) Simpan ke IndexedDB agar tahan refresh/offline
+      await syncPut({ localId, items, total, metode, username, waktu, status: "MENUNGGU_SYNC" });
+
+      // 3) Kirim ke worker (background, tidak blokir UI)
+      try {
+        const data = await fetchJson(`${WORKER_URL}/api/order`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items, total, metode, username })
+        });
+        // Sukses: ganti entry lokal dengan data asli
+        const idx = kasirHistory.findIndex(h => String(h.localId) === String(localId));
+        if (idx >= 0) {
+          kasirHistory[idx] = {
+            id: data.id,
+            invoice: data.invoice || data.id,
+            waktu: data.waktu || waktu,
+            items,
+            total,
+            status: data.status || "BARU",
+            metode,
+            username,
+            synced: true
+          };
+        }
+        await syncDel(localId);
+        pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+        updateSyncBadge();
+        renderKasirHistory();
+        return data;
+      } catch (e) {
+        // Gagal: order tetap di UI (MENUNGGU_SYNC) + IndexedDB, dikirim ulang saat online
+        throw e;
+      }
+    }
+
+    // Re-sinkron saat kembali online
+    window.addEventListener("online", () => {
+      flushSyncQueue();
+      flushStatusQueue();
+      flushItemQueue();
+      loadMenu();
+    });
 
     // ===== Tab switching =====
     const tabKasir = document.getElementById("tab-kasir");
@@ -4593,12 +4792,8 @@ async function loadPayConfig() {
         if (normalEntries.length) {
           const items = normalEntries.map(({ item, qty, catatan }) => ({ nama: item.nama, qty, harga: Number(item.harga), catatan: catatan || "" }));
           const total = items.reduce((s, i) => s + i.harga * i.qty, 0);
-          // semua role (termasuk guest) kirim ke worker → kasir bisa lihat & konfirmasi
-          const data = await fetchJson(`${WORKER_URL}/api/order`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ items, total, metode: payMetode, username })
-          });
+          // Optimistic UI: order muncul segera di riwayat, sinkron ke worker di background.
+          const data = await createOrderOptimistic({ items, total, metode: payMetode, username });
           invoices.push(data.invoice || data.id);
           // guest: catat juga di localStorage — riwayat sesi sampai logout
           if (session && session.role === "GUEST") {
@@ -4861,8 +5056,140 @@ async function loadPayConfig() {
       return `<select class="status-select ${cls}" data-id="${escapeAttr(String(id))}" title="Ubah status"${dis}>${opts}</select>`;
     }
 
+    // Antrean perubahan status offline (mirip pending_orders)
+    async function syncStatusPut(record) {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction(["pending_status"], "readwrite");
+        const store = tx.objectStore("pending_status");
+        const r = store.put({ orderId: record.id, status: record.status, waktu: record.waktu });
+        r.onsuccess = () => {
+          pendingStatusCount++;
+          updateSyncBadge();
+          resolve(r.result);
+        };
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+    async function syncStatusDel(orderId) {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction(["pending_status"], "readwrite");
+        const store = tx.objectStore("pending_status");
+        const r = store.delete(orderId);
+        r.onsuccess = () => {
+          pendingStatusCount = Math.max(0, pendingStatusCount - 1);
+          updateSyncBadge();
+          resolve();
+        };
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+    async function syncStatusGetAll() {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction(["pending_status"], "readonly");
+        const store = tx.objectStore("pending_status");
+        const r = store.getAll();
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+    async function flushStatusQueue() {
+      if (!idb) return;
+      let rows;
+      try { rows = await syncStatusGetAll(); } catch (e) { return; }
+      for (const row of rows) {
+        try {
+          await fetchJson(`${WORKER_URL}/api/order/status`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: row.id, status: row.status })
+          });
+          await syncStatusDel(row.id);
+        } catch (e) {
+          // biarkan di antrean, coba lagi saat online berikutnya
+        }
+      }
+    }
+
+    // ===== Sync Queue untuk Item Toggle =====
+    async function syncItemPut(record) {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction(["pending_items"], "readwrite");
+        const store = tx.objectStore("pending_items");
+        const key = `${record.orderId}:${record.itemIdx}`;
+        const r = store.put({ key, orderId: record.orderId, itemIdx: record.itemIdx, done: record.done, waktu: record.waktu });
+        r.onsuccess = () => {
+          pendingItemCount++;
+          updateSyncBadge();
+          resolve(r.result);
+        };
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+    async function syncItemDel(orderId, itemIdx) {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction(["pending_items"], "readwrite");
+        const store = tx.objectStore("pending_items");
+        const key = `${orderId}:${itemIdx}`;
+        const r = store.delete(key);
+        r.onsuccess = () => {
+          pendingItemCount = Math.max(0, pendingItemCount - 1);
+          updateSyncBadge();
+          resolve();
+        };
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+    async function syncItemGetAll() {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction(["pending_items"], "readonly");
+        const store = tx.objectStore("pending_items");
+        const r = store.getAll();
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = e => reject(e.target.error);
+      });
+    }
+    async function flushItemQueue() {
+      if (!idb) return;
+      let rows;
+      try { rows = await syncItemGetAll(); } catch (e) { return; }
+      for (const row of rows) {
+        try {
+          await fetchJson(`${WORKER_URL}/api/order/${encodeURIComponent(row.orderId)}/item-toggle`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ itemIndex: row.itemIdx, done: row.done })
+          });
+          await syncItemDel(row.orderId, row.itemIdx);
+        } catch (e) {
+          // biarkan di antrean
+        }
+      }
+    }
+
     async function updateStatus(id, status) {
       if (session && (session.role === "USER" || session.role === "GUEST")) { toast("Tidak punya akses ubah status", true); return; }
+
+      const o = kasirHistory.find(x => String(x.id) === String(id));
+      if (!o) { toast("Order tidak ditemukan", true); return; }
+      const prevStatus = o.status;
+
+      // --- Optimistic: ubah segera di UI ---
+      o.status = status;
+      renderKasirHistory();
+
+      // Simpan ke IndexedDB agar tahan offline/refresh
+      await openSyncDb();
+      try {
+        if (!idb.objectStoreNames.contains("pending_status")) {
+          // store belum dibuat (db versi 1 cuma punya pending_orders)
+          throw new Error("pending_status store not ready");
+        }
+        await syncStatusPut({ id, status, waktu: new Date().toISOString() });
+      } catch (e) {
+        // abaikan jika store belum tersedia — request tetap akan dikirim
+      }
+
+      // --- Kirim ke worker (background, tak menunda UI) ---
       try {
         await fetchJson(`${WORKER_URL}/api/order/status`, {
           method: "POST",
@@ -4870,11 +5197,16 @@ async function loadPayConfig() {
           body: JSON.stringify({ id, status })
         });
         toast(`Invoice ${id} → ${status} ✓`);
-        loadKasirHistory();
+        await syncStatusDel(id);
+        loadMenu();   // refresh porsi stok di menu kasir
       } catch (e) {
+        // Rollback saat gagal
+        o.status = prevStatus;
+        renderKasirHistory();
         console.error(e);
-        toast("Gagal update status: " + e.message, true);
-        loadKasirHistory();
+        toast("Gagal update status — akan dicoba ulang saat online", true);
+      } finally {
+        if (pendingSyncCount > 0) flushStatusQueue();
       }
     }
 
@@ -4991,10 +5323,18 @@ async function loadPayConfig() {
         if (session && session.role === "USER") {
           all = all.filter(o => (o.username || "guest") === session.username);
         }
-        kasirHistory = all;
+        // Pertahankan entri MENUNGGU_SYNC lokal (belum sukses sinkron) agar tak hilang
+        // saat loadKasirHistory menimpa dari server. Entri yang sudah sukses sinkron
+        // telah diubah statusnya dari MENUNGGU_SYNC, jadi tak akan duplikat.
+        const pendingLocal = kasirHistory.filter(o => o.status === "MENUNGGU_SYNC");
+        kasirHistory = pendingLocal.concat(all);
         renderKasirHistory();
         // filter Terlaris bergantung pada riwayat → segarkan kartu begitu data tiba
         if (catFilter === "bestseller") renderMenu();
+        // Background: kirim ulang antrean offline jika ada (tak menunda render di atas)
+        if (pendingSyncCount > 0) flushSyncQueue();
+        flushStatusQueue();
+        flushItemQueue();
       } catch (e) {
         console.error(e);
       }
@@ -5204,10 +5544,20 @@ async function loadPayConfig() {
             o.items = res.items;
           }
           renderKasirHistory();
+          // Bersihkan antrean item-toggle jika ada
+          await syncItemDel(orderId, itemIdx);
         } catch (err) {
+          // Simpan ke antrean untuk retry saat online
+          await openSyncDb();
+          try {
+            if (idb.objectStoreNames.contains("pending_items")) {
+              await syncItemPut({ orderId, itemIdx, done: !prevDone, waktu: new Date().toISOString() });
+            }
+          } catch (_) { /* store belum siap */ }
+          // Rollback UI
           o.items[itemIdx].done = prevDone;
           renderKasirHistory();
-          toast("Gagal mengubah status item: " + err.message, true);
+          toast("Gagal mengubah status item — akan dicoba ulang saat online", true);
         }
         return;
       }

@@ -1656,9 +1656,21 @@
             s3.createIndex("status", "done", { unique: false });
           }
         };
-        req.onsuccess = e => { idb = e.target.result; resolve(idb); };
+        req.onsuccess = e => { idb = e.target.result; resolve(idb); recalcPendingCounts(); };
         req.onerror = e => reject(e.target.error);
+        req.onblocked = () => console.warn("IndexedDB upgrade blocked — close other tabs");
       });
+    }
+
+    async function recalcPendingCounts() {
+      try {
+        const [statusRows, itemRows] = await Promise.all([syncStatusGetAll(), syncItemGetAll()]);
+        pendingStatusCount = statusRows.length;
+        pendingItemCount = itemRows.length;
+        updateSyncBadge();
+      } catch (e) {
+        console.warn("Recalc pending counts failed:", e);
+      }
     }
 
     function syncPut(order) {
@@ -1708,7 +1720,9 @@
       if (!idb) return;
       let rows;
       try { rows = await syncGetAll(); } catch (e) { return; }
-      for (const row of rows) {
+      // Hanya proses order yang status MENUNGGU_SYNC (sudah synced tidak perlu dikirim ulang)
+      const pendingRows = rows.filter(r => r.status === "MENUNGGU_SYNC");
+      for (const row of pendingRows) {
         try {
           const data = await fetchJson(`${WORKER_URL}/api/order`, {
             method: "POST",
@@ -1768,7 +1782,7 @@
       updateFloatCart();
 
       // 2) Simpan ke IndexedDB agar tahan refresh/offline
-      await syncPut({ localId, items, total, metode, username, waktu, status: "MENUNGGU_SYNC" });
+      await syncPut({ id: localId, localId, items, total, metode, username, waktu, status: "MENUNGGU_SYNC" });
 
       // 3) Kirim ke worker (background, tidak blokir UI)
       try {
@@ -2192,6 +2206,7 @@ async function loadPayConfig() {
         });
         toast(`Tersimpan ${res.menu} menu ✓`);
         await loadMenuData();   // reload state dari server (pastikan status tersimpan benar)
+        invalidateMenuCache();
         loadMenu();   // refresh kasir
       } catch (e) {
         console.error(e);
@@ -2503,6 +2518,7 @@ async function loadPayConfig() {
         })
       });
       toast(`Tersimpan: ${res.bahan} bahan, ${res.resep} resep ✓`);
+      invalidateMenuCache();
       loadMenu();   // harga jual auto-update dari modal baru
       loadBahanLog();   // refresh riwayat penambahan
     }
@@ -2812,9 +2828,13 @@ async function loadPayConfig() {
 
     // ===== Manajemen Shift (Closing Kasir) =====
     let currentShift = null;
+let _checkActiveShiftTimer = null;
 
     async function checkActiveShift() {
       if (!session || (session.role !== "ADMIN" && session.role !== "KASIR")) return;
+      // Debounce: avoid multiple rapid calls
+      if (_checkActiveShiftTimer) clearTimeout(_checkActiveShiftTimer);
+      _checkActiveShiftTimer = setTimeout(async () => {
       try {
         const res = await fetchJson(`${WORKER_URL}/api/shifts/active`);
         if (res && res.active && res.shift) {
@@ -2826,7 +2846,8 @@ async function loadPayConfig() {
       } catch (e) {
         console.error("checkActiveShift error:", e);
       }
-    }
+    }, 300); // 300ms debounce
+  };
 
     function updateShiftButtonsUI() {
       const ddBtn = document.getElementById("dd-shift-toggle");
@@ -4110,12 +4131,37 @@ async function loadPayConfig() {
     let currentTab = "kasir";
     let subCur = "menu";
 
+    // ===== Cache Menu Lokal (TTL 60 detik) =====
+    let _menuCache = { data: null, bahanMenipis: null, expires: 0 };
+    const MENU_CACHE_TTL = 60_000;
+
+    function invalidateMenuCache() {
+      _menuCache.data = null;
+      _menuCache.bahanMenipis = null;
+      _menuCache.expires = 0;
+    }
+
     async function loadMenu() {
+      const now = Date.now();
+      if (_menuCache.data && _menuCache.expires > now) {
+        // Cache hit: gunakan data lokal
+        menu = _menuCache.data;
+        buildModalMap();
+        renderBahanMenipis(_menuCache.bahanMenipis || []);
+        populateCats();
+        renderMenu();
+        document.getElementById("status").style.display = "none";
+        return;
+      }
+
       try {
         const data = await fetchJson(`${WORKER_URL}/api/menu`);
         menu = Array.isArray(data) ? data : data.menu;
-        buildModalMap();   // rebuild modalMap once per menu load, not per renderReport
-        renderBahanMenipis(Array.isArray(data) ? [] : data.bahanMenipis);
+        _menuCache.data = menu;
+        _menuCache.bahanMenipis = Array.isArray(data) ? [] : data.bahanMenipis;
+        _menuCache.expires = now + MENU_CACHE_TTL;
+        buildModalMap();
+        renderBahanMenipis(_menuCache.bahanMenipis);
         populateCats();
         renderMenu();
         document.getElementById("status").style.display = "none";
@@ -4239,6 +4285,7 @@ async function loadPayConfig() {
         body: JSON.stringify({ nama: bahan, jumlah: Number(jml), username: session ? session.username : "guest" })
       }).then(res => {
         toast(`Stok ${res.nama} → ${res.stokBaru} ✓`);
+        invalidateMenuCache();
         loadMenu();
       }).catch(e => toast("Gagal restock: " + e.message, true));
     }

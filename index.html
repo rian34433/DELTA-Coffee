@@ -83,7 +83,8 @@
   display:none;align-items:center;justify-content:center;
   min-width:20px;height:20px;background:var(--red);color:#fff;
   border-radius:999px;font-size:.7rem;font-weight:700;padding:0 6px;
-  margin-left:8px;animation:syncPulse 1.2s infinite;
+  position:absolute;right:16px;
+  animation:syncPulse 1.2s infinite;
 }
 @keyframes syncPulse{0%,100%{opacity:1}50%{opacity:.55}}
     /* Baris kedua: menu kiri, auth kanan */
@@ -714,8 +715,8 @@
   <div class="app">
     <header>
       <!-- Baris 1: judul di tengah -->
-      <div style="display:flex;align-items:center;gap:8px">
-        <h1 style="margin:0">☕ DELTA Coffee</h1>
+      <div style="display:flex;align-items:center;justify-content:center;position:relative;width:100%">
+        <h1 style="margin:0;position:absolute;left:50%;transform:translateX(-50%)">☕ DELTA Coffee</h1>
         <span id="sync-badge" class="sync-badge" title="Pesanan belum ter-sinkron ke server">–</span>
       </div>
       <p id="status" style="display:none"></p>
@@ -1727,7 +1728,34 @@
       try { rows = await syncGetAll(); } catch (e) { return; }
       // Hanya proses order yang status MENUNGGU_SYNC (sudah synced tidak perlu dikirim ulang)
       const pendingRows = rows.filter(r => r.status === "MENUNGGU_SYNC");
+      // Cegah duplikat: jika ada beberapa row MENUNGGU_SYNC dengan items/total/metode yang sama,
+      // hanya kirim 1 yang pertama, hapus sisanya (data duplikat)
+      const seenSyncKeys = new Set();
       for (const row of pendingRows) {
+        const syncKey = `${row.total}|${row.metode}|${row.username}|${(row.items || []).map(i => `${i.nama}|${i.qty}|${i.harga}`).sort().join(";;")}`;
+        if (seenSyncKeys.has(syncKey)) {
+          // Duplikat — hapus dari IndexedDB tanpa mengirim ke server
+          await syncDel(row.id);
+          pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+          continue;
+        }
+        seenSyncKeys.add(syncKey);
+
+        // Skip jika order ini sudah ada di riwayat (baik synced maupun optimistic),
+        // cegah pengiriman ulang yang menghasilkan duplikat invoice di server
+        const alreadyInHistory = kasirHistory.some(h =>
+          String(h.total) === String(row.total) &&
+          String(h.metode).toLowerCase() === String(row.metode).toLowerCase() &&
+          String(h.username || "").toLowerCase() === String(row.username || "").toLowerCase() &&
+          (h.items || []).map(i => `${String(i.nama || "").toLowerCase()}|${Number(i.qty)}|${Number(i.harga)}`).sort().join(";;") ===
+          (row.items || []).map(i => `${String(i.nama || "").toLowerCase()}|${Number(i.qty)}|${Number(i.harga)}`).sort().join(";;")
+        );
+        if (alreadyInHistory) {
+          await syncDel(row.id);
+          pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+          continue;
+        }
+
         try {
           const data = await fetchJson(`${WORKER_URL}/api/order`, {
             method: "POST",
@@ -1762,7 +1790,21 @@
     }
 
     // Buat order optimistic: tampil segera di UI, sinkron ke worker di background.
+    // Mengembalikan Promise yang resolve saat server mengkonfirmasi order.
     function createOrderOptimistic({ items, total, metode, username }) {
+      // Cegah duplikat: cek apakah sudah ada order MENUNGGU_SYNC dengan item yang sama & total yang sama
+      const itemsKey = items.map(i => `${i.nama}|${i.qty}|${i.harga}`).sort().join(";;");
+      const existingPending = kasirHistory.find(h =>
+        h.status === "MENUNGGU_SYNC" &&
+        h.total === total &&
+        h.items &&
+        items.map(i => `${i.nama}|${i.qty}|${i.harga}`).sort().join(";;") === itemsKey
+      );
+      if (existingPending) {
+        // Sudah ada pending order yang sama — jangan duplikasi
+        return Promise.resolve(existingPending);
+      }
+
       const localId = "LOCAL-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
       const waktu = new Date().toISOString();
 
@@ -1790,36 +1832,38 @@
         syncPut({ id: localId, localId, items, total, metode, username, waktu, status: "MENUNGGU_SYNC" });
       }).catch(() => {});
 
-      // 3) Kirim ke worker di background (non-blocking)
-      fetchJson(`${WORKER_URL}/api/order`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items, total, metode, username })
-      }).then(data => {
-        const idx = kasirHistory.findIndex(h => String(h.localId) === String(localId));
-        if (idx >= 0) {
-          kasirHistory[idx] = {
-            id: data.id,
-            invoice: data.invoice || data.id,
-            waktu: data.waktu || waktu,
-            items,
-            total,
-            status: data.status || "BARU",
-            metode,
-            username,
-            synced: true
-          };
-        }
-        syncDel(localId);
-        pendingSyncCount = Math.max(0, pendingSyncCount - 1);
-        updateSyncBadge();
-        renderKasirHistory();
-        loadMenu();
-      }).catch(e => {
-        console.error("Background order sync failed:", e);
+      // 3) Kirim ke worker di background
+      return new Promise((resolve, reject) => {
+        fetchJson(`${WORKER_URL}/api/order`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items, total, metode, username })
+        }).then(data => {
+          const idx = kasirHistory.findIndex(h => String(h.localId) === String(localId));
+          if (idx >= 0) {
+            kasirHistory[idx] = {
+              id: data.id,
+              invoice: data.invoice || data.id,
+              waktu: data.waktu || waktu,
+              items,
+              total,
+              status: data.status || "BARU",
+              metode,
+              username,
+              synced: true
+            };
+          }
+          syncDel(localId);
+          pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+          updateSyncBadge();
+          renderKasirHistory();
+          loadMenu();
+          resolve(data);
+        }).catch(e => {
+          console.error("Background order sync failed:", e);
+          reject(e);
+        });
       });
-
-      return localOrder;
     }
 
     // Re-sinkron saat kembali online
@@ -4786,8 +4830,10 @@ let _checkActiveShiftTimer = null;
     // directItems: array {item,qty,catatan} untuk "Beli Langsung" — tidak menyentuh cart utama.
     // Kalau null/undefined, pakai cart global seperti biasa.
     let _payDirectItems = null;
+    let _isCheckingOut = false;   // guard: cegah double-submit saat checkout
     function openPayModal(directItems) {
       _payDirectItems = directItems || null;
+      _isCheckingOut = false;     // reset guard saat modal dibuka baru
       payMetode = "Tunai";
       const entries = _payDirectItems
         ? _payDirectItems
@@ -4845,6 +4891,11 @@ let _checkActiveShiftTimer = null;
         (img ? `<img src="${escapeAttr(img)}" alt="${escapeAttr(payMetode)}">` : "");
     }
     document.getElementById("pay-confirm").addEventListener("click", async () => {
+      if (_isCheckingOut) {
+        toast("Sedang memproses pesanan sebelumnya, silakan tunggu hingga selesai.", true);
+        return;
+      }
+      _isCheckingOut = true;
       const isDirectPay = !!_payDirectItems;
       const entries = isDirectPay ? _payDirectItems : Object.values(cart);
       if (!isDirectPay && !cartCount()) return;
@@ -4853,6 +4904,7 @@ let _checkActiveShiftTimer = null;
         // tutup modal pay dulu — overlayCount harus seimbang saat login membuka pay lagi
         closeOverlay("pay");
         promptLogin();
+        _isCheckingOut = false;
         return;
       }
       const btn = document.getElementById("pay-confirm");
@@ -4867,8 +4919,8 @@ let _checkActiveShiftTimer = null;
         if (normalEntries.length) {
           const items = normalEntries.map(({ item, qty, catatan }) => ({ nama: item.nama, qty, harga: Number(item.harga), catatan: catatan || "" }));
           const total = items.reduce((s, i) => s + i.harga * i.qty, 0);
-          // Optimistic UI (non-blocking): order muncul segera di riwayat tanpa menunggu network.
-          const data = createOrderOptimistic({ items, total, metode: payMetode, username });
+          // Tunggu server konfirmasi sebelum bersihkan UI — jaga data tak hilang kalau gagal
+          const data = await createOrderOptimistic({ items, total, metode: payMetode, username });
           invoices.push(data.invoice || data.id);
           if (session && session.role === "GUEST") {
             recordGuestOrder({
@@ -4912,7 +4964,15 @@ let _checkActiveShiftTimer = null;
           }
         }
 
-        // Tutup modal dan bersihkan keranjang secara instan (non-blocking untuk custom order juga)
+        // Tunggu semua custom order selesai sebelum bersihkan UI (cegah data hilang kalau gagal)
+        try {
+          await Promise.all(customPromises);
+        } catch (err) {
+          console.error("Custom order sync failed:", err);
+          toast("Sebagian pesanan custom gagal disinkron", true);
+        }
+
+        // Tutup modal dan bersihkan keranjang hanya setelah semua order selesai diproses
         pendingCheckout = null;
         if (!isDirectPay) {
           Object.keys(cart).forEach(k => delete cart[k]);
@@ -4923,14 +4983,7 @@ let _checkActiveShiftTimer = null;
         _payDirectItems = null;
         closeOverlay("pay");
         toast(`Pesanan berhasil dicatat — ${payMetode} ✓`);
-
-        // Tunggu custom orders selesai di background tanpa menahan UI
-        Promise.all(customPromises).then(() => {
-          loadMenu();
-        }).catch(err => {
-          console.error("Custom order sync failed:", err);
-          toast("Sebagian pesanan custom gagal disinkron", true);
-        });
+        _isCheckingOut = false;   // reset guard agar checkout berikutnya bisa dijalankan
         loadKasirHistory();
       } catch (e) {
         console.error(e);
@@ -5068,7 +5121,8 @@ let _checkActiveShiftTimer = null;
           username: o.username || "guest", metode: o.metode || "Tunai",
           // HPP historis: dibutuhkan laporan laba, jangan buang saat parsing
           hargaModal: Number.isFinite(Number(o.hargaModal)) && o.hargaModal !== "" ? Number(o.hargaModal) : undefined,
-          _customOrder: !!(o._customOrder || (Array.isArray(rawItems) && rawItems.some(i => i && i._custom)))
+          _customOrder: !!(o._customOrder || (Array.isArray(rawItems) && rawItems.some(i => i && i._custom))),
+          synced: true   // Order dari server sudah tentu sinkron, cegah flushSyncQueue kirim ulang
         };
       }).sort((a, b) => String(b.invoice).localeCompare(String(a.invoice)));
     }
@@ -5284,6 +5338,7 @@ let _checkActiveShiftTimer = null;
         });
         toast(`Invoice ${id} → ${status} ✓`);
         await syncStatusDel(id);
+        await loadKasirHistory();   // reconcile local state dengan server truth
         loadMenu();   // refresh porsi stok di menu kasir
       } catch (e) {
         // Rollback saat gagal
@@ -5403,21 +5458,63 @@ let _checkActiveShiftTimer = null;
           if (catFilter === "bestseller") renderMenu();
           return;
         }
+        // Populate pendingLocal dari IndexedDB agar order offline tak hilang
+        pendingLocal = pendingLocal || [];
+        if (idb) {
+          const rows = await new Promise((resolve, reject) => {
+            const tx = idb.transaction("pending_orders", "readonly");
+            const store = tx.objectStore("pending_orders");
+            const getAllReq = store.getAll();
+            getAllReq.onsuccess = () => resolve(getAllReq.result);
+            getAllReq.onerror = reject;
+          });
+          // Dedup pendingLocal: jika ada beberapa row MENUNGGU_SYNC dengan items/total/metode yang sama,
+          // hanya sisakan yang pertama (mencegah duplikat setelah reload halaman)
+          const pendingDedup = rows.filter(r => r.status === "MENUNGGU_SYNC");
+          const seenPendingKeys = new Set();
+          const pendingUnique = [];
+          for (const r of pendingDedup) {
+            const key = `${r.total}|${r.metode}|${r.username}|${(r.items || []).map(i => `${i.nama}|${i.qty}|${i.harga}`).sort().join(";;")}`;
+            if (!seenPendingKeys.has(key)) {
+              seenPendingKeys.add(key);
+              pendingUnique.push(r);
+            } else {
+              // Duplikat — hapus dari IndexedDB tanpa mengirim ke server
+              try { syncDel(r.id); } catch (_) {}
+            }
+          }
+          pendingLocal = pendingUnique.map(r => ({ ...r }));
+          pendingSyncCount = pendingLocal.length;
+        }
+
         const rows = await fetchJson(`${WORKER_URL}/api/orders`);
         let all = parseOrders(rows);
         // USER: cuma riwayat sendiri. KASIR/ADMIN: semua.
         if (session && session.role === "USER") {
           all = all.filter(o => (o.username || "guest") === session.username);
         }
+        // Normalisasi item untuk dedup: abaikan hargaModal, urutkan item, gunakan lowercase username
+        function normKey(o) {
+          const items = (o.items || []).map(i => `${String(i.nama || "").toLowerCase()}|${Number(i.qty)}|${Number(i.harga)}`).sort().join(";;");
+          return `${String(o.total)}|${String(o.metode).toLowerCase()}|${String(o.username || "").toLowerCase()}|${items}`;
+        }
+        // Buat key unik untuk setiap order server berdasarkan isi (untuk deteksi duplikat dengan pendingLocal)
+        const serverKeys = new Set();
+        all.forEach(o => serverKeys.add(normKey(o)));
         // Pertahankan entri MENUNGGU_SYNC lokal (belum sukses sinkron) agar tak hilang
         // saat loadKasirHistory menimpa dari server. Entri yang sudah sukses sinkron
         // telah diubah statusnya dari MENUNGGU_SYNC, jadi tak akan duplikat.
         // Pastikan tidak ada duplikasi ID order dari penggabungan pendingLocal dan server
         const seenIds = new Set();
         const mergedList = [];
-        // Masukkan pendingLocal dulu
+        // Masukkan pendingLocal dulu — skip jika sudah ada di server (sudah di-sinkron)
         pendingLocal.forEach(o => {
           const idStr = String(o.id);
+          const key = normKey(o);
+          if (serverKeys.has(key)) {
+            // Sudah ada di server, jangan tambahkan lagi dari pendingLocal
+            return;
+          }
           if (!seenIds.has(idStr)) {
             seenIds.add(idStr);
             mergedList.push(o);
@@ -5445,7 +5542,8 @@ let _checkActiveShiftTimer = null;
       }
     }
 
-    let selectedOrderIds = new Set();
+    let pendingLocal = [];   // orders dari IndexedDB status MENUNGGU_SYNC (akan di-populate saat loadKasirHistory)
+let selectedOrderIds = new Set();
 
     function updateMergeButtonState() {
       const btn = document.getElementById("merge-orders-btn");

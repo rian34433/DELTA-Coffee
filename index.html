@@ -2894,6 +2894,10 @@ async function loadPayConfig() {
       const showCustom = role === "KASIR" || role === "ADMIN";
       document.getElementById("custom-order-btn").style.display = showCustom ? "" : "none";
 
+      // Sub-tab Bahan: hanya ADMIN & KASIR
+      document.getElementById("sub-bahan").style.display = isStaff ? "" : "none";
+      document.getElementById("bahan-add").style.display = isStaff ? "" : "none";
+
       // USER: sembunyikan aksi batal/hapus riwayat (kasir riwayat cuma view)
       // (di-render via renderKasirHistory)
     }

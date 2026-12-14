@@ -5128,7 +5128,13 @@ let _checkActiveShiftTimer = null;
           _customOrder: !!(o._customOrder || (Array.isArray(rawItems) && rawItems.some(i => i && i._custom))),
           synced: true   // Order dari server sudah tentu sinkron, cegah flushSyncQueue kirim ulang
         };
-      }).sort((a, b) => String(b.invoice).localeCompare(String(a.invoice)));
+      });
+      // Urutkan order terbaru di atas berdasarkan waktu transaksi (ISO string sortable)
+      return rows.sort((a, b) => {
+        const wa = new Date(a.waktu || 0).getTime();
+        const wb = new Date(b.waktu || 0).getTime();
+        return wb - wa;
+      });
     }
 
     function formatWaktu(s) {

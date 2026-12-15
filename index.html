@@ -72,7 +72,7 @@
     header{
       position:sticky;top:0;z-index:50;
       display:flex;flex-direction:column;align-items:center;
-      margin:-18px -20px 18px;padding:10px 20px 12px;
+      margin:-18px -20px 18px;padding:18px 20px 20px;
       background:linear-gradient(to bottom,rgba(251,248,243,.92),rgba(251,248,243,.7));
       -webkit-backdrop-filter:saturate(160%) blur(14px);backdrop-filter:saturate(160%) blur(14px);
       border-bottom:1px solid rgba(221,205,185,.55);
@@ -1832,38 +1832,38 @@
         syncPut({ id: localId, localId, items, total, metode, username, waktu, status: "MENUNGGU_SYNC" });
       }).catch(() => {});
 
-      // 3) Kirim ke worker di background
-      return new Promise((resolve, reject) => {
-        fetchJson(`${WORKER_URL}/api/order`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ items, total, metode, username })
-        }).then(data => {
-          const idx = kasirHistory.findIndex(h => String(h.localId) === String(localId));
-          if (idx >= 0) {
-            kasirHistory[idx] = {
-              id: data.id,
-              invoice: data.invoice || data.id,
-              waktu: data.waktu || waktu,
-              items,
-              total,
-              status: data.status || "BARU",
-              metode,
-              username,
-              synced: true
-            };
-          }
-          syncDel(localId);
-          pendingSyncCount = Math.max(0, pendingSyncCount - 1);
-          updateSyncBadge();
-          renderKasirHistory();
-          loadMenu();
-          resolve(data);
-        }).catch(e => {
-          console.error("Background order sync failed:", e);
-          reject(e);
-        });
+      // 3) Kirim ke worker di background (jangan await — UI tidak perlu menunggu server)
+      fetchJson(`${WORKER_URL}/api/order`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items, total, metode, username })
+      }).then(data => {
+        const idx = kasirHistory.findIndex(h => String(h.localId) === String(localId));
+        if (idx >= 0) {
+          kasirHistory[idx] = {
+            id: data.id,
+            invoice: data.invoice || data.id,
+            waktu: data.waktu || waktu,
+            items,
+            total,
+            status: data.status || "BARU",
+            metode,
+            username,
+            synced: true
+          };
+        }
+        syncDel(localId);
+        pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+        updateSyncBadge();
+        renderKasirHistory();
+        loadMenu();
+      }).catch(e => {
+        // Tetap MENUNGGU_SYNC, akan dicoba ulang oleh flushSyncQueue
+        console.error("Background order sync failed:", e);
       });
+
+      // Return segera — UI tidak perlu menunggu server response
+      return localOrder;
     }
 
     // Re-sinkron saat kembali online
@@ -4923,7 +4923,7 @@ let _checkActiveShiftTimer = null;
         if (normalEntries.length) {
           const items = normalEntries.map(({ item, qty, catatan }) => ({ nama: item.nama, qty, harga: Number(item.harga), catatan: catatan || "" }));
           const total = items.reduce((s, i) => s + i.harga * i.qty, 0);
-          // Tunggu server konfirmasi sebelum bersihkan UI — jaga data tak hilang kalau gagal
+          // Optimistic: return segera tanpa menunggu server response
           const data = await createOrderOptimistic({ items, total, metode: payMetode, username });
           invoices.push(data.invoice || data.id);
           if (session && session.role === "GUEST") {
@@ -4976,7 +4976,7 @@ let _checkActiveShiftTimer = null;
           toast("Sebagian pesanan custom gagal disinkron", true);
         }
 
-        // Tutup modal dan bersihkan keranjang hanya setelah semua order selesai diproses
+        // Bersihkan keranjang & tutup modal segera — order MENUNGGU_SYNC sinkron di latar belakang
         pendingCheckout = null;
         if (!isDirectPay) {
           Object.keys(cart).forEach(k => delete cart[k]);
@@ -4986,9 +4986,11 @@ let _checkActiveShiftTimer = null;
         }
         _payDirectItems = null;
         closeOverlay("pay");
-        toast(`Pesanan berhasil dicatat — ${payMetode} ✓`);
-        _isCheckingOut = false;   // reset guard agar checkout berikutnya bisa dijalankan
-        loadKasirHistory();
+        toast("Pesanan dibuat — sinkronisasi di latar belakang", true);
+        _isCheckingOut = false;
+        // loadKasirHistory() diabaikan sengaja: createOrderOptimistic sudah renderKasirHistory(),
+        // dan background .then() akan update UI saat server response. Memanggil loadKasirHistory()
+        // di sini akan menggabungkan pendingLocal lagi → order muncul duplikat.
       } catch (e) {
         console.error(e);
         toast("Gagal bayar: " + e.message, true);

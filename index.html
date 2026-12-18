@@ -72,7 +72,7 @@
     header{
       position:sticky;top:0;z-index:50;
       display:flex;flex-direction:column;align-items:center;
-      margin:-18px -20px 18px;padding:18px 20px 20px;
+      margin:-18px -20px 18px;padding:10px 20px 12px;
       background:linear-gradient(to bottom,rgba(251,248,243,.92),rgba(251,248,243,.7));
       -webkit-backdrop-filter:saturate(160%) blur(14px);backdrop-filter:saturate(160%) blur(14px);
       border-bottom:1px solid rgba(221,205,185,.55);
@@ -444,8 +444,10 @@
     .prod-add:active,.modal-buy:active{transform:translateY(0) scale(.99)}
     .prod-add{border-radius:0 0 var(--r-xl) var(--r-xl)}
 
-    .prod-page{flex-direction:column;justify-content:flex-start;background:var(--surface);padding:0;animation:prodUp .34s var(--ease)}
+    .prod-page{flex-direction:column;justify-content:flex-start;background:var(--surface);padding:0;animation:prodUp .34s var(--ease) both}
+    .prod-page.exiting{animation:prodDown .34s var(--ease) both}
     @keyframes prodUp{from{opacity:0;transform:translateY(44px)}to{opacity:1;transform:none}}
+    @keyframes prodDown{from{opacity:1;transform:none}to{opacity:0;transform:translateY(44px)}}
     .prod-page-top{
       display:flex;align-items:center;gap:12px;width:100%;padding:12px 16px;
       border-bottom:1px solid var(--line);background:var(--glass);
@@ -1721,6 +1723,10 @@
       }
     }
 
+    // Batas maksimal percobaan ulang per order sebelum dihapus dari antrean
+    // (mencegah sinkronisasi nyangkut / loop tak berujung saat server selalu gagal)
+    const MAX_SYNC_RETRIES = 3;
+
     // Kirim ulang semua order yang belum ter-sinkron (offline sebelumnya).
     async function flushSyncQueue() {
       if (!idb) return;
@@ -1731,12 +1737,14 @@
       // Cegah duplikat: jika ada beberapa row MENUNGGU_SYNC dengan items/total/metode yang sama,
       // hanya kirim 1 yang pertama, hapus sisanya (data duplikat)
       const seenSyncKeys = new Set();
+      let rendered = false;
       for (const row of pendingRows) {
         const syncKey = `${row.total}|${row.metode}|${row.username}|${(row.items || []).map(i => `${i.nama}|${i.qty}|${i.harga}`).sort().join(";;")}`;
         if (seenSyncKeys.has(syncKey)) {
           // Duplikat — hapus dari IndexedDB tanpa mengirim ke server
           await syncDel(row.id);
           pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+          rendered = true;
           continue;
         }
         seenSyncKeys.add(syncKey);
@@ -1753,6 +1761,16 @@
         if (alreadyInHistory) {
           await syncDel(row.id);
           pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+          rendered = true;
+          continue;
+        }
+
+        const retries = Number(row.retries || 0);
+        if (retries >= MAX_SYNC_RETRIES) {
+          // Gagal terlalu banyak kali — hapus dari antrean agar tidak nyangkut selamanya
+          await syncDel(row.id);
+          pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+          rendered = true;
           continue;
         }
 
@@ -1779,14 +1797,21 @@
           }
           await syncDel(row.id);
           pendingSyncCount = Math.max(0, pendingSyncCount - 1);
-          updateSyncBadge();
-          renderKasirHistory();
+          rendered = true;
         } catch (e) {
-          // Masih gagal — biarkan di antrean, coba lagi saat online berikutnya
-          pendingSyncCount++;
+          // Masih gagal — tambah retries, biarkan di antrean, coba lagi saat online berikutnya
+          await openSyncDb();
+          try {
+            await syncPut({ ...row, retries: retries + 1 });
+          } catch (_) { /* abaikan gagal simpan retries */ }
+          rendered = true;
         }
       }
-      updateSyncBadge();
+      // Render sekali saja setelah semua order diproses (bukan di dalam loop)
+      if (rendered) {
+        updateSyncBadge();
+        renderKasirHistory();
+      }
     }
 
     // Buat order optimistic: tampil segera di UI, sinkron ke worker di background.
@@ -1829,7 +1854,7 @@
 
       // 2) Simpan ke IndexedDB agar tahan refresh/offline (di background)
       openSyncDb().then(() => {
-        syncPut({ id: localId, localId, items, total, metode, username, waktu, status: "MENUNGGU_SYNC" });
+        syncPut({ id: localId, localId, items, total, metode, username, waktu, status: "MENUNGGU_SYNC", retries: 0 });
       }).catch(() => {});
 
       // 3) Kirim ke worker di background (jangan await — UI tidak perlu menunggu server)
@@ -1868,7 +1893,7 @@
 
     // Re-sinkron saat kembali online
     window.addEventListener("online", () => {
-      flushSyncQueue();
+      debouncedFlushSyncQueue();
       flushStatusQueue();
       flushItemQueue();
       loadMenu();
@@ -2357,6 +2382,10 @@ async function loadPayConfig() {
         timeoutId = setTimeout(() => fn(...args), delay);
       };
     }
+
+    // Debounced flushSyncQueue: mencegah pemanggilan berulang cepat dari banyak event handler
+    // yang memicu loadKasirHistory() → flushSyncQueue(), yang dapat menyebabkan loop re-sync tak terbatas.
+    const debouncedFlushSyncQueue = debounce(flushSyncQueue, 500);
 
     // edit inline — simpan ke state
     function syncRecInput(inp) {
@@ -4602,7 +4631,19 @@ let _checkActiveShiftTimer = null;
     // counter overlay terbuka — body di-lock selama ≥1 overlay aktif
     let overlayCount = 0;
     function closeOverlay(id) {
-      document.getElementById(id + "-overlay").style.display = "none";
+      const el = document.getElementById(id + "-overlay");
+      // Animasi keluar untuk detail produk — tunggu selesai sebelum sembunyikan
+      if (id === "prod") {
+        el.classList.add("exiting");
+        setTimeout(() => {
+          el.style.display = "none";
+          el.classList.remove("exiting");
+          if (overlayCount > 0) overlayCount--;
+          if (overlayCount <= 0) { overlayCount = 0; document.body.classList.remove("modal-open"); }
+        }, 340);
+        return;
+      }
+      el.style.display = "none";
       if (overlayCount > 0) overlayCount--;
       if (overlayCount <= 0) { overlayCount = 0; document.body.classList.remove("modal-open"); }
     }
@@ -5546,7 +5587,7 @@ let _checkActiveShiftTimer = null;
         // filter Terlaris bergantung pada riwayat → segarkan kartu begitu data tiba
         if (catFilter === "bestseller") renderMenu();
         // Background: kirim ulang antrean offline jika ada (tak menunda render di atas)
-        if (pendingSyncCount > 0) flushSyncQueue();
+        if (pendingSyncCount > 0) debouncedFlushSyncQueue();
         flushStatusQueue();
         flushItemQueue();
       } catch (e) {
